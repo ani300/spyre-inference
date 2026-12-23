@@ -386,8 +386,7 @@ def sparse_decode_chunked(
         init=torch.zeros_like(x_chunks),
         active_count=count.abs(),
     )
-    if batch == 1:
-        # [chunks, 1, H/chunks] is already [1, H] in memory order; the general
-        # transpose+reshape view of a for_each_tile result is dropped at batch 1.
-        return result.reshape(batch, hidden)
-    return result.transpose(0, 1).reshape(batch, hidden)
+    # The caller reads [B, H] in the default layout, not the loop carry's. At batch 1
+    # contiguous() and a plain clone() are no-ops on this transpose; this clone is not.
+    out = result.transpose(0, 1).clone(memory_format=torch.contiguous_format)
+    return out.reshape(batch, hidden)

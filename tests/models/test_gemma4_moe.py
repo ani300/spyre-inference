@@ -1316,6 +1316,76 @@ def test_traced_grouped_dispatch_matches_dense_reference(monkeypatch, sticks):
     torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-2, rtol=2e-2)
 
 
+_opaque_moe: list = []
+
+
+@torch.library.custom_op("spyre_inference_test::moe_forward", mutates_args=())
+def _moe_forward(x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    return _opaque_moe[0](x, logits)
+
+
+@_moe_forward.register_fake
+def _(x, logits):
+    return torch.empty_like(x)
+
+
+def test_sparse_moe_behind_an_opaque_op_reads_right_in_a_compiled_consumer(monkeypatch):
+    """A compiled consumer reads an opaque op's output (fake: empty_like) in the default layout;
+    a host readback reads the tensor's own layout and passes either way. Decode slices span two
+    sticks, as gemma-4's do; 100 tokens take the sparse prefill region."""
+    import torch._functorch.config
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+    from torch_spyre._C import get_elem_in_stick
+
+    from spyre_inference import sparse_moe
+    from spyre_inference.moe import SpyreMoERecipe, _prepare_layer
+
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    monkeypatch.delenv("SPYRE_MOE_CHUNKS", raising=False)
+    stick = get_elem_in_stick(torch.float16)
+    chunks = HIDDEN // (2 * stick)
+    monkeypatch.setattr(sparse_moe, "sparse_decode_chunk_count", lambda *args: chunks)
+    torch.manual_seed(0)
+    w13 = torch.randn(EXPERTS, 2 * INTER, HIDDEN, dtype=torch.float16) * 0.05
+    w2 = torch.randn(EXPERTS, HIDDEN, INTER, dtype=torch.float16) * 0.05
+    layer = _RoutedExperts(w13.clone(), w2.clone())
+    layer.spyre_moe_recipe = SpyreMoERecipe("gelu_tanh", "full_softmax")
+    layer.spyre_moe_impl = "sparse"
+    layer.spyre_moe_regions = {}
+    _prepare_layer(layer)
+    assert layer.spyre_moe_sparse_chunks == chunks
+    method = _unquantized_method()
+    _opaque_moe[:] = [lambda x, logits: method.apply_monolithic(layer, x, logits)]
+    consumer = torch.compile(
+        lambda x, logits: _moe_forward(x, logits) * 2,
+        backend="inductor",
+        fullgraph=True,
+        dynamic=False,
+    )
+    gate, up, down = (
+        w13[:, :INTER].transpose(1, 2),
+        w13[:, INTER:].transpose(1, 2),
+        w2.transpose(1, 2),
+    )
+    # As the worker sets it: the regions compile inside the consumer's first call.
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        for batch in (1, 2, 8, 100):
+            x, logits = _inputs(batch)
+            actual = consumer(x.to("spyre"), logits.to("spyre"))
+            probs = torch.softmax(logits.float(), dim=-1)
+            expected = _dense_reference(x, probs, gate, up, down, torch.ones(EXPERTS), TOP_K)
+            torch.testing.assert_close(
+                actual.cpu().float(),
+                2 * expected,
+                atol=2e-2,
+                rtol=2e-2,
+                msg=lambda m, batch=batch: f"batch {batch}: {m}",
+            )
+    assert {"sparse_decode", "sparse_prefill"} <= layer.spyre_moe_regions.keys()
+
+
 def test_persistent_expert_loop_matches_dense_on_host():
     from spyre_inference.moe import _moe_persistent
 

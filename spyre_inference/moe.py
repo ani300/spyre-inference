@@ -1298,12 +1298,18 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     probs = _region(layer, "probs", _probs)(
                         router_logits, layer.spyre_moe_route_dtype
                     )
+            from torch_spyre._C import SpyreTensorLayout
             from torch_spyre._inductor import config as spyre_config
 
             with moe_scope, persistent_scope, spyre_config.patch(_sparse_compiler_config()):
-                return _region(layer, "sparse_decode" if decode else "sparse_prefill", _sparse)(
+                out = _region(layer, "sparse_decode" if decode else "sparse_prefill", _sparse)(
                     layer, x, router_logits, decode, probs
                 )
+            if decode or out.device.type != "spyre":
+                return out
+            # A view of the prefill accumulator, whose token rows are outermost; the block
+            # graph reads this op's output in the default layout.
+            return out.to(device_layout=SpyreTensorLayout(list(out.shape), out.dtype))
         if torch.compiler.is_compiling():
             # Traced into the block graph, which SpyreMoERunner only does for stick-aligned
             # batches: the persistent form runs inline, without compiled regions or their
